@@ -25,8 +25,7 @@ PlasmoidItem {
     // Codex (OpenAI)
     property var codexUsageData: null
     property string codexError: ""
-    property string resolvedCodexToken: ""  // loaded from auth.json or config
-    property bool codexAuthLoading: false
+    property bool codexAvailable: false
 
     // Antigravity (agy CLI)
     property var antigravityUsageData: null
@@ -44,7 +43,7 @@ PlasmoidItem {
     property bool codexLoading: false
     property bool antigravityLoading: false
     property bool vercelLoading: false
-    readonly property bool isLoading: claudeLoading || glmLoading || codexLoading || codexAuthLoading || antigravityLoading || vercelLoading
+    readonly property bool isLoading: claudeLoading || glmLoading || codexLoading || antigravityLoading || vercelLoading
     property var lastUpdated: null
 
     // Configuration properties
@@ -54,7 +53,6 @@ PlasmoidItem {
     property bool cfg_antigravityEnabled: plasmoid.configuration.antigravityEnabled
     property bool cfg_vercelEnabled: plasmoid.configuration.vercelEnabled
     property string cfg_glmToken: plasmoid.configuration.glmToken
-    property string cfg_codexToken: plasmoid.configuration.codexToken
     property string cfg_vercelToken: plasmoid.configuration.vercelToken
     property int cfg_refreshInterval: plasmoid.configuration.refreshInterval
     property int cfg_warningThreshold: plasmoid.configuration.warningThreshold
@@ -63,7 +61,7 @@ PlasmoidItem {
     // Derived
     property bool hasClaudeConfig: cfg_claudeEnabled && claudeAvailable
     property bool hasGlmConfig: cfg_glmEnabled && cfg_glmToken !== ""
-    property bool hasCodexConfig: cfg_codexEnabled && resolvedCodexToken !== ""
+    property bool hasCodexConfig: cfg_codexEnabled && codexAvailable
     property bool hasAntigravityConfig: cfg_antigravityEnabled && antigravityAvailable
     property bool hasVercelConfig: cfg_vercelEnabled && cfg_vercelToken !== ""
     property bool hasAnyConfig: services.some(service => service.enabled)
@@ -103,11 +101,11 @@ PlasmoidItem {
             title: "Codex (OpenAI)",
             letter: "O",
             enabled: hasCodexConfig,
-            loading: codexLoading || codexAuthLoading,
+            loading: codexLoading,
             error: codexError,
             hasData: codexUsageData != null,
-            loadingMessage: "Fetching usage from ChatGPT",
-            windows: usageWindows(codexUsageData, ["session", "weekly"]),
+            loadingMessage: "Reading usage from the Codex CLI",
+            windows: usageWindows(codexUsageData, ["session", "weekly", "monthly"]),
             extras: codexCreditsExtras(codexUsageData),
         },
         {
@@ -288,45 +286,6 @@ PlasmoidItem {
         }
 
         attempt(1)
-    }
-
-    // ============================================================
-    // Codex token loading from ~/.codex/auth.json
-    // ============================================================
-
-    function resolveCodexToken() {
-        if (!cfg_codexEnabled) return
-
-        // If user set a manual token in config, use it
-        if (cfg_codexToken !== "") {
-            resolvedCodexToken = cfg_codexToken
-            return
-        }
-
-        // Try to load from ~/.codex/auth.json using python3 to extract the token.
-        // The executable handler expects the last line of stdout to be a numeric
-        // status code (curl -w pattern). Python prints token then status line.
-        codexAuthLoading = true
-
-        var script = "import json,os; p=os.path.expanduser('~/.codex/auth.json'); d=json.load(open(p)); t=d.get('OPENAI_API_KEY','') or d.get('tokens',{}).get('access_token','') or d.get('tokens',{}).get('accessToken',''); print(t); print(0)"
-        var cmd = "python3 -c " + shellEscape(script) + " 2>/dev/null"
-
-        requestHandlers[cmd] = function(response) {
-            codexAuthLoading = false
-
-            if (response.error) {
-                return
-            }
-
-            if (response.status !== undefined && response.status === 0) {
-                var token = (response.body || "").trim()
-                if (token) {
-                    resolvedCodexToken = token
-                    fetchCodexUsage()
-                }
-            }
-        }
-        executable.connectSource(cmd)
     }
 
     // ============================================================
@@ -533,79 +492,101 @@ PlasmoidItem {
     // Codex (OpenAI) data fetching
     // ============================================================
 
+    function probeCodex() {
+        var cmd = "command -v codex >/dev/null 2>&1; echo $?"
+
+        requestHandlers[cmd] = function(response) {
+            codexAvailable = response.status === 0
+
+            if (!codexAvailable) {
+                codexUsageData = null
+
+                if (cfg_codexEnabled) {
+                    codexError = "Codex CLI (codex) not found in PATH"
+                }
+
+                return
+            }
+
+            fetchCodexUsage()
+        }
+
+        executable.connectSource(cmd)
+    }
+
+    // The Codex CLI has no usage command, but its app server answers account/rateLimits/read with
+    // the same windows ChatGPT shows, and it refreshes the login itself
+    readonly property string codexRateLimitsScript: Qt.resolvedUrl("../code/codex-rate-limits.sh").toString().replace(/^file:\/\//, "")
+
     function fetchCodexUsage() {
-        if (!cfg_codexEnabled || !resolvedCodexToken) return
+        if (!hasCodexConfig) return
 
         codexLoading = true
         codexError = ""
 
-        curlRequest("https://chatgpt.com/backend-api/wham/usage", function(response) {
+        var cmd = "bash " + shellEscape(codexRateLimitsScript) + "; echo $?"
+
+        requestHandlers[cmd] = function(response) {
             codexLoading = false
 
-            if (response.error) {
-                codexError = response.error
-                return
-            }
-
-            if (response.challenge) {
-                codexError = "Cloudflare challenge - will retry"
-                return
-            }
-
-            if (response.status === 401 || response.status === 403) {
-                codexError = "Codex token expired - run 'codex' to re-authenticate"
-                return
-            }
-
-            if (response.status !== 200) {
-                codexError = "Failed to fetch Codex usage: " + response.status
+            if (response.status !== 0) {
+                codexError = "Codex CLI returned no usage - run 'codex' to check the login"
                 return
             }
 
             try {
-                var data = JSON.parse(response.body)
-                processCodexData(data)
+                var message = JSON.parse(response.body)
+
+                if (message.error) {
+                    codexError = "Codex CLI: " + message.error.message
+                    return
+                }
+
+                processCodexData(message.result.rateLimits)
                 lastUpdated = new Date()
             } catch (e) {
                 codexError = "Failed to parse Codex data"
             }
-        }, {
-            bearerToken: resolvedCodexToken,
-            cookieJar: "codex",
-        })
-    }
-
-    function processCodexData(data) {
-        var newData = {}
-
-        if (data.rate_limit) {
-            // Primary window (5-hour session)
-            if (data.rate_limit.primary_window) {
-                var pw = data.rate_limit.primary_window
-                newData.session = {
-                    used: pw.used_percent !== undefined ? pw.used_percent : 0,
-                    resets_at: pw.reset_at ? new Date(pw.reset_at * 1000) : null,
-                    resets_in: pw.reset_at ? formatTimeRemaining(new Date(pw.reset_at * 1000)) : "",
-                }
-            }
-
-            // Secondary window (7-day weekly)
-            if (data.rate_limit.secondary_window) {
-                var sw = data.rate_limit.secondary_window
-                newData.weekly = {
-                    used: sw.used_percent !== undefined ? sw.used_percent : 0,
-                    resets_at: sw.reset_at ? new Date(sw.reset_at * 1000) : null,
-                    resets_in: sw.reset_at ? formatTimeRemaining(new Date(sw.reset_at * 1000)) : "",
-                }
-            }
         }
 
-        // Credits (optional)
-        if (data.credits) {
+        executable.connectSource(cmd)
+    }
+
+    // Plans differ in their windows: Plus has 5-hour and weekly ones, Free a single 30-day one,
+    // so each window is filed by its duration rather than by being primary or secondary
+    function codexWindowKey(window, fallback) {
+        var minutes = window.windowDurationMins
+
+        if (minutes == null) return fallback
+        if (minutes <= 24 * 60) return "session"
+        if (minutes <= 7 * 24 * 60) return "weekly"
+
+        return "monthly"
+    }
+
+    function processCodexData(rateLimits) {
+        var newData = {}
+        var windows = [[rateLimits.primary, "session"], [rateLimits.secondary, "weekly"]]
+
+        windows.forEach(entry => {
+            var window = entry[0]
+
+            if (window == null) return
+
+            var resetsAt = window.resetsAt == null ? null : new Date(window.resetsAt * 1000)
+
+            newData[codexWindowKey(window, entry[1])] = {
+                used: window.usedPercent,
+                resets_at: resetsAt,
+                resets_in: formatTimeRemaining(resetsAt),
+            }
+        })
+
+        if (rateLimits.credits) {
             newData.credits = {
-                hasCredits: data.credits.has_credits || false,
-                unlimited: data.credits.unlimited || false,
-                balance: data.credits.balance !== undefined ? data.credits.balance : null,
+                hasCredits: rateLimits.credits.hasCredits,
+                unlimited: rateLimits.credits.unlimited,
+                balance: rateLimits.credits.balance == null ? null : parseFloat(rateLimits.credits.balance),
             }
         }
 
@@ -912,7 +893,7 @@ PlasmoidItem {
     }
 
     onCfg_codexEnabledChanged: {
-        if (cfg_codexEnabled) resolveCodexToken()
+        if (cfg_codexEnabled) probeCodex()
         else codexUsageData = null
     }
 
@@ -935,17 +916,6 @@ PlasmoidItem {
         glmUsageData = null
         if (cfg_glmToken) {
             fetchGlmUsage()
-        }
-    }
-
-    onCfg_codexTokenChanged: {
-        codexUsageData = null
-        resolvedCodexToken = ""
-        if (cfg_codexToken) {
-            resolvedCodexToken = cfg_codexToken
-            fetchCodexUsage()
-        } else {
-            resolveCodexToken()
         }
     }
 
@@ -1108,7 +1078,7 @@ PlasmoidItem {
     Component.onCompleted: {
         probeClaude()
         if (hasGlmConfig) fetchGlmUsage()
-        resolveCodexToken()
+        probeCodex()
         probeAntigravity()
         if (hasVercelConfig) fetchVercelUsage()
     }

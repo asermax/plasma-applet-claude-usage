@@ -12,6 +12,7 @@ PlasmaComponents.ScrollView {
     padding: Kirigami.Units.gridUnit
 
     property bool claudeAvailable: false
+    property bool codexAvailable: false
     property bool antigravityAvailable: false
 
     // Plasma only scans the config page's ROOT item for cfg_* properties, so
@@ -22,7 +23,6 @@ PlasmaComponents.ScrollView {
     property alias cfg_antigravityEnabled: antigravityEnabledSwitch.checked
     property alias cfg_vercelEnabled: vercelEnabledSwitch.checked
     property alias cfg_glmToken: glmTokenField.text
-    property alias cfg_codexToken: codexTokenField.text
     property alias cfg_vercelToken: vercelTokenField.text
     property alias cfg_refreshInterval: refreshIntervalSpinBox.value
     property alias cfg_warningThreshold: warningThresholdSpinBox.value
@@ -84,27 +84,22 @@ PlasmaComponents.ScrollView {
 
         Kirigami.Separator {
             Kirigami.FormData.isSection: true
-            Kirigami.FormData.label: i18n("Codex Authentication (OpenAI)")
+            Kirigami.FormData.label: i18n("Codex (Codex CLI)")
         }
 
         Switch {
             id: codexEnabledSwitch
             Kirigami.FormData.label: i18n("Enabled:")
-        }
-
-        TextField {
-            id: codexTokenField
-            Kirigami.FormData.label: i18n("Codex Token (optional):")
-            placeholderText: i18n("Leave empty to auto-detect from ~/.codex/auth.json")
-            echoMode: TextInput.Password
-            Layout.fillWidth: true
+            enabled: scrollView.codexAvailable
         }
 
         PlasmaComponents.Label {
             Layout.fillWidth: true
-            text: i18n("The Codex token is loaded automatically from ~/.codex/auth.json\nif you have the Codex CLI installed and are logged in.\nRun 'codex' in your terminal to set up authentication.\n\nTo manually override, paste your Codex OAuth access token above.\nFind it in ~/.codex/auth.json → tokens.access_token")
+            text: scrollView.codexAvailable
+                ? i18n("Usage is read from the Codex CLI's app server, so no token is needed.\nRun 'codex' once to log in if the widget reports an auth error.")
+                : i18n("The Codex CLI ('codex') was not found in PATH, so this cannot be enabled.\nInstall the Codex CLI to track Codex usage.")
             font: Kirigami.Theme.smallFont
-            color: Kirigami.Theme.disabledTextColor
+            color: scrollView.codexAvailable ? Kirigami.Theme.disabledTextColor : Kirigami.Theme.negativeTextColor
             wrapMode: Text.WordWrap
             Layout.topMargin: Kirigami.Units.smallSpacing
         }
@@ -200,6 +195,7 @@ PlasmaComponents.ScrollView {
             var available = data["exit code"] === 0
 
             if (sourceName === "command -v claude") scrollView.claudeAvailable = available
+            if (sourceName === "command -v codex") scrollView.codexAvailable = available
             if (sourceName === "command -v agy") scrollView.antigravityAvailable = available
 
             disconnectSource(sourceName)
@@ -208,6 +204,7 @@ PlasmaComponents.ScrollView {
 
     Component.onCompleted: {
         toolProbe.connectSource("command -v claude")
+        toolProbe.connectSource("command -v codex")
         toolProbe.connectSource("command -v agy")
     }
 }

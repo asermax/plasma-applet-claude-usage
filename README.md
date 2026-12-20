@@ -36,22 +36,21 @@ cp -r contents metadata.json ~/.local/share/plasma/plasmoids/com.github.claude-u
 
 Right-click the widget and select "Configure" to access settings:
 
-1. **Enabled** (Claude, Antigravity): Both are read from their CLIs, so there is nothing to paste
+1. **Enabled** (Claude, Codex, Antigravity): All three are read from their CLIs, so there is nothing to paste
    - Claude: the `claude` binary from `claude-code`, logged in
+   - Codex: the `codex` binary from the Codex CLI, logged in
    - Antigravity: the `agy` binary from `antigravity-cli`, logged in
    - Each switch stays disabled when its CLI is not in `PATH`
 
 2. **GLM Token**: Open platform token from z.ai, pasted from the browser
 
-3. **Codex Token** (optional): Leave empty to reuse `~/.codex/auth.json`
+3. **AI Gateway API key** (Vercel Token Pass): Any AI Gateway API key of the team that holds the pass
 
-4. **AI Gateway API key** (Vercel Token Pass): Any AI Gateway API key of the team that holds the pass
+4. **Refresh interval**: How often to update (default: 5 minutes)
 
-5. **Refresh interval**: How often to update (default: 5 minutes)
+5. **Warning threshold**: Percentage for yellow color (default: 75%)
 
-6. **Warning threshold**: Percentage for yellow color (default: 75%)
-
-7. **Critical threshold**: Percentage for red color (default: 90%)
+6. **Critical threshold**: Percentage for red color (default: 90%)
 
 Claude needs no token either. The widget runs
 `claude -p "/usage" --output-format json` and parses the session and weekly lines from the report,
@@ -61,6 +60,14 @@ providing `claude`) installed and logged in on the same machine. The switch stay
 
 That command runs locally and costs no API usage, so polling it does not eat into the limits the
 widget reports. A poll takes about six seconds.
+
+### Codex
+
+Codex needs no token. The Codex CLI has no usage command, so `contents/code/codex-rate-limits.sh`
+starts `codex app-server` and asks it for the account's rate limits, the same windows ChatGPT
+shows. It needs the Codex CLI (providing `codex`) installed and logged in on the same machine, and
+takes about a second per poll. Each window is labelled by its length: Plus reports a 5-hour session
+and a weekly allowance, Free a single monthly one.
 
 ### Antigravity
 
@@ -88,7 +95,7 @@ Each service is read from a CLI or an HTTPS endpoint:
 
 - Claude: `claude -p "/usage" --output-format json`
 - GLM: `https://api.z.ai/api/monitor/usage/quota/limit` with your token
-- Codex: `https://chatgpt.com/backend-api/wham/usage` with your OAuth token
+- Codex: `account/rateLimits/read` on the Codex CLI's app server (`contents/code/codex-rate-limits.sh`)
 - Antigravity: `agy -p "/quota" --output-format json`
 - Vercel Token Pass: `https://ai-gateway.vercel.sh/v1/credits` with your AI Gateway API key
 
@@ -121,6 +128,8 @@ The widget hasn't fetched data yet or no service is configured.
 plasma-applet-claude-usage/
 ├── metadata.json              # Plasma 6 plugin metadata
 ├── contents/
+│   ├── code/
+│   │   └── codex-rate-limits.sh # Reads Codex usage from the Codex CLI's app server
 │   ├── ui/
 │   │   ├── main.qml           # Fetching, the services list, tray and popup layout
 │   │   ├── UsageRing.qml      # One tray ring
