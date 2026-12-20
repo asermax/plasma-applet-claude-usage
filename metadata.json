@@ -7,7 +7,7 @@
             }
         ],
         "Category": "System Information",
-        "Description": "Displays AI coding assistant usage statistics in the system tray (Claude, GLM, Codex/OpenAI)",
+        "Description": "Displays AI coding assistant usage statistics in the system tray (Claude, GLM, Codex/OpenAI, Antigravity, Vercel Token Pass)",
         "Icon": "view-statistics",
         "Id": "com.github.claude-usage",
         "Name": "Claude Code Usage",

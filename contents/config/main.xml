@@ -27,6 +27,11 @@
             <label>Enable Antigravity tracking</label>
         </entry>
 
+        <entry name="vercelEnabled" type="Bool">
+            <default>false</default>
+            <label>Enable Vercel Token Pass tracking</label>
+        </entry>
+
         <entry name="refreshInterval" type="Int">
             <default>300</default>
             <label>Refresh interval in seconds</label>
@@ -61,6 +66,12 @@
             <default></default>
             <label>Codex Token (optional override)</label>
             <whatsthis>Optional manual override for the Codex OAuth token. If empty, the token is loaded automatically from ~/.codex/auth.json (when the Codex CLI is installed and logged in).</whatsthis>
+        </entry>
+
+        <entry name="vercelToken" type="String">
+            <default></default>
+            <label>Vercel AI Gateway API key</label>
+            <whatsthis>An AI Gateway API key for the team that holds the Token Pass, used to read its credit from https://ai-gateway.vercel.sh/v1/credits</whatsthis>
         </entry>
     </group>
 

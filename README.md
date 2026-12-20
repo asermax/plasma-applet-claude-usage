@@ -5,7 +5,7 @@ A KDE Plasma 6 system tray widget that displays Claude Code usage statistics.
 ## Features
 
 - Displays session (5-hour) and weekly (7-day) usage percentages
-- Tracks several services side by side: Claude, GLM (z.ai), Codex and Antigravity
+- Tracks several services side by side: Claude, GLM (z.ai), Codex, Antigravity and Vercel Token Pass
 - Color-coded status (green/yellow/red based on thresholds)
 - Configurable refresh interval
 
@@ -45,11 +45,13 @@ Right-click the widget and select "Configure" to access settings:
 
 3. **Codex Token** (optional): Leave empty to reuse `~/.codex/auth.json`
 
-4. **Refresh interval**: How often to update (default: 5 minutes)
+4. **AI Gateway API key** (Vercel Token Pass): Any AI Gateway API key of the team that holds the pass
 
-5. **Warning threshold**: Percentage for yellow color (default: 75%)
+5. **Refresh interval**: How often to update (default: 5 minutes)
 
-6. **Critical threshold**: Percentage for red color (default: 90%)
+6. **Warning threshold**: Percentage for yellow color (default: 75%)
+
+7. **Critical threshold**: Percentage for red color (default: 90%)
 
 Claude needs no token either. The widget runs
 `claude -p "/usage" --output-format json` and parses the session and weekly lines from the report,
@@ -69,6 +71,17 @@ logged in on the same machine. The switch stays disabled when `agy` is not in `P
 
 Antigravity takes about four seconds per poll, since each refresh starts the CLI.
 
+### Vercel Token Pass
+
+The widget reads the team's Token Pass credit from `https://ai-gateway.vercel.sh/v1/credits`, so it
+needs an AI Gateway API key. Create one in the Vercel dashboard under AI Gateway → API Keys, or with
+`vercel ai-gateway api-keys create --name plasma-widget`. The Vercel CLI login token does not work:
+AI Gateway rejects it.
+
+The ring (`V`) shows the 5-hour window, and the popup also shows the monthly allowance used. The
+endpoint reports dollars, so the widget derives the monthly allowance from the 5-hour window limit,
+which is 20% of it. Token Pass Plus has no 5-hour windows, so the widget cannot track that tier.
+
 ## How It Works
 
 Each service is read from a CLI or an HTTPS endpoint:
@@ -77,6 +90,7 @@ Each service is read from a CLI or an HTTPS endpoint:
 - GLM: `https://api.z.ai/api/monitor/usage/quota/limit` with your token
 - Codex: `https://chatgpt.com/backend-api/wham/usage` with your OAuth token
 - Antigravity: `agy -p "/quota" --output-format json`
+- Vercel Token Pass: `https://ai-gateway.vercel.sh/v1/credits` with your AI Gateway API key
 
 All processing happens locally in QML/JavaScript - no external services or backends needed.
 
@@ -108,14 +122,29 @@ plasma-applet-claude-usage/
 ├── metadata.json              # Plasma 6 plugin metadata
 ├── contents/
 │   ├── ui/
-│   │   └── main.qml           # Main applet UI (all logic here)
+│   │   ├── main.qml           # Fetching, the services list, tray and popup layout
+│   │   ├── UsageRing.qml      # One tray ring
+│   │   ├── ServiceSection.qml # One provider's block in the popup
+│   │   ├── UsageBar.qml       # One usage window row in the popup
+│   │   ├── LoadingRow.qml
+│   │   └── configGeneral.qml   # Configuration UI
 │   └── config/
 │       ├── config.qml          # Config model
-│       ├── configGeneral.qml   # Configuration UI
 │       └── main.xml            # KConfig schema
 ├── install.sh
 └── README.md
 ```
+
+### Adding a provider
+
+1. Add its state (`<name>UsageData`, `<name>Error`, `<name>Loading`) and a fetch function that stores
+   each usage window as `{ used, resets_in }`, with `used` as a percentage
+2. Add its `cfg_` properties, a `has<Name>Config` flag and the config entries in `main.xml` and
+   `configGeneral.qml`
+3. Add an entry to the `services` list in `main.qml`, naming the letter for its ring and the keys of
+   its usage windows
+
+The tray ring, the popup section and the tooltip lines come from that entry.
 
 ## License
 

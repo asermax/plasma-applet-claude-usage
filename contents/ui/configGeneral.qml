@@ -20,8 +20,10 @@ PlasmaComponents.ScrollView {
     property alias cfg_glmEnabled: glmEnabledSwitch.checked
     property alias cfg_codexEnabled: codexEnabledSwitch.checked
     property alias cfg_antigravityEnabled: antigravityEnabledSwitch.checked
+    property alias cfg_vercelEnabled: vercelEnabledSwitch.checked
     property alias cfg_glmToken: glmTokenField.text
     property alias cfg_codexToken: codexTokenField.text
+    property alias cfg_vercelToken: vercelTokenField.text
     property alias cfg_refreshInterval: refreshIntervalSpinBox.value
     property alias cfg_warningThreshold: warningThresholdSpinBox.value
     property alias cfg_criticalThreshold: criticalThresholdSpinBox.value
@@ -125,6 +127,33 @@ PlasmaComponents.ScrollView {
                 : i18n("The Antigravity CLI ('agy') was not found in PATH, so this cannot be enabled.\nInstall the antigravity-cli package to track Antigravity quota.")
             font: Kirigami.Theme.smallFont
             color: scrollView.antigravityAvailable ? Kirigami.Theme.disabledTextColor : Kirigami.Theme.negativeTextColor
+            wrapMode: Text.WordWrap
+            Layout.topMargin: Kirigami.Units.smallSpacing
+        }
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: i18n("Vercel Token Pass")
+        }
+
+        Switch {
+            id: vercelEnabledSwitch
+            Kirigami.FormData.label: i18n("Enabled:")
+        }
+
+        TextField {
+            id: vercelTokenField
+            Kirigami.FormData.label: i18n("AI Gateway API key:")
+            placeholderText: i18n("Paste an AI Gateway API key here")
+            echoMode: TextInput.Password
+            Layout.fillWidth: true
+        }
+
+        PlasmaComponents.Label {
+            Layout.fillWidth: true
+            text: i18n("Any AI Gateway API key of the team that holds the Token Pass works.\nCreate one in the Vercel dashboard under AI Gateway → API Keys,\nor run 'vercel ai-gateway api-keys create --name plasma-widget'.\n\nThe Vercel CLI login token is not accepted by AI Gateway.")
+            font: Kirigami.Theme.smallFont
+            color: Kirigami.Theme.disabledTextColor
             wrapMode: Text.WordWrap
             Layout.topMargin: Kirigami.Units.smallSpacing
         }

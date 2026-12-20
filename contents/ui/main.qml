@@ -33,13 +33,18 @@ PlasmoidItem {
     property string antigravityError: ""
     property bool antigravityAvailable: false
 
+    // Vercel Token Pass (AI Gateway)
+    property var vercelUsageData: null
+    property string vercelError: ""
+
     // Shared
     // Per service, so a slow CLI does not clear the flag for a request that is still running
     property bool claudeLoading: false
     property bool glmLoading: false
     property bool codexLoading: false
     property bool antigravityLoading: false
-    readonly property bool isLoading: claudeLoading || glmLoading || codexLoading || codexAuthLoading || antigravityLoading
+    property bool vercelLoading: false
+    readonly property bool isLoading: claudeLoading || glmLoading || codexLoading || codexAuthLoading || antigravityLoading || vercelLoading
     property var lastUpdated: null
 
     // Configuration properties
@@ -47,8 +52,10 @@ PlasmoidItem {
     property bool cfg_glmEnabled: plasmoid.configuration.glmEnabled
     property bool cfg_codexEnabled: plasmoid.configuration.codexEnabled
     property bool cfg_antigravityEnabled: plasmoid.configuration.antigravityEnabled
+    property bool cfg_vercelEnabled: plasmoid.configuration.vercelEnabled
     property string cfg_glmToken: plasmoid.configuration.glmToken
     property string cfg_codexToken: plasmoid.configuration.codexToken
+    property string cfg_vercelToken: plasmoid.configuration.vercelToken
     property int cfg_refreshInterval: plasmoid.configuration.refreshInterval
     property int cfg_warningThreshold: plasmoid.configuration.warningThreshold
     property int cfg_criticalThreshold: plasmoid.configuration.criticalThreshold
@@ -58,7 +65,86 @@ PlasmoidItem {
     property bool hasGlmConfig: cfg_glmEnabled && cfg_glmToken !== ""
     property bool hasCodexConfig: cfg_codexEnabled && resolvedCodexToken !== ""
     property bool hasAntigravityConfig: cfg_antigravityEnabled && antigravityAvailable
-    property bool hasAnyConfig: hasClaudeConfig || hasGlmConfig || hasCodexConfig || hasAntigravityConfig
+    property bool hasVercelConfig: cfg_vercelEnabled && cfg_vercelToken !== ""
+    property bool hasAnyConfig: services.some(service => service.enabled)
+
+    // One entry per provider, in display order. The tray rings, the popup sections and the
+    // tooltip are all built from this list, so a new provider only needs its fetch code, its
+    // config entries and an entry here. Each window key names an entry of the provider's usage
+    // data shaped as { used, resets_in } and picks its label from windowLabels; the first window
+    // found drives the ring.
+    readonly property var services: [
+        {
+            name: "Claude",
+            title: "Claude",
+            letter: "C",
+            enabled: hasClaudeConfig,
+            loading: claudeLoading,
+            error: lastError,
+            hasData: usageData != null,
+            loadingMessage: "Reading usage from the Claude Code CLI",
+            windows: usageWindows(usageData, ["session", "weekly"]),
+            extras: [],
+        },
+        {
+            name: "GLM",
+            title: "GLM",
+            letter: "G",
+            enabled: hasGlmConfig,
+            loading: glmLoading,
+            error: glmError,
+            hasData: glmUsageData != null,
+            loadingMessage: "Fetching usage from z.ai",
+            windows: usageWindows(glmUsageData, ["session", "tools"]),
+            extras: [],
+        },
+        {
+            name: "Codex",
+            title: "Codex (OpenAI)",
+            letter: "O",
+            enabled: hasCodexConfig,
+            loading: codexLoading || codexAuthLoading,
+            error: codexError,
+            hasData: codexUsageData != null,
+            loadingMessage: "Fetching usage from ChatGPT",
+            windows: usageWindows(codexUsageData, ["session", "weekly"]),
+            extras: codexCreditsExtras(codexUsageData),
+        },
+        {
+            name: "Antigravity",
+            title: "Antigravity",
+            letter: "A",
+            enabled: hasAntigravityConfig,
+            loading: antigravityLoading,
+            error: antigravityError,
+            hasData: antigravityUsageData != null,
+            loadingMessage: "Reading quota from the Antigravity CLI",
+            windows: usageWindows(antigravityUsageData, ["session", "weekly"]),
+            extras: [],
+        },
+        {
+            name: "Vercel",
+            title: "Vercel Token Pass",
+            letter: "V",
+            enabled: hasVercelConfig,
+            loading: vercelLoading,
+            error: vercelError,
+            hasData: vercelUsageData != null,
+            loadingMessage: "Fetching Token Pass credit from AI Gateway",
+            windows: usageWindows(vercelUsageData, ["session", "monthly"]),
+            extras: [],
+        },
+    ]
+
+    // The popup and the tooltip both label usage windows from here
+    readonly property var windowLabels: ({
+        session: "Session allowance (5h)",
+        weekly: "Weekly allowance",
+        monthly: "Monthly allowance",
+        tools: "Monthly tool allowance",
+    })
+
+    readonly property var enabledServices: services.filter(service => service.enabled)
 
     // ============================================================
     // Timer for periodic refresh
@@ -424,32 +510,19 @@ PlasmoidItem {
             return
         }
 
-        var newData = { level: response.data.level || "unknown" }
+        var newData = {}
 
         for (var i = 0; i < response.data.limits.length; i++) {
             var limit = response.data.limits[i]
-
-            if (limit.type === "TIME_LIMIT") {
-                newData.timeLimit = {
-                    usage: limit.usage,
-                    currentValue: limit.currentValue,
-                    remaining: limit.remaining,
-                    percentage: limit.percentage,
-                    resetsAt: new Date(limit.nextResetTime),
-                    resetsIn: formatTimeRemaining(new Date(limit.nextResetTime)),
-                    usageDetails: limit.usageDetails || [],
-                }
+            var resetsAt = new Date(limit.nextResetTime)
+            var entry = {
+                used: limit.percentage,
+                resets_at: resetsAt,
+                resets_in: formatTimeRemaining(resetsAt),
             }
 
-            if (limit.type === "TOKENS_LIMIT") {
-                newData.tokensLimit = {
-                    percentage: limit.percentage,
-                    unit: limit.unit,
-                    number: limit.number,
-                    resetsAt: new Date(limit.nextResetTime),
-                    resetsIn: formatTimeRemaining(new Date(limit.nextResetTime)),
-                }
-            }
+            if (limit.type === "TOKENS_LIMIT") newData.session = entry
+            if (limit.type === "TIME_LIMIT") newData.tools = entry
         }
 
         glmUsageData = newData
@@ -644,6 +717,88 @@ PlasmoidItem {
     }
 
     // ============================================================
+    // Vercel Token Pass (AI Gateway) data fetching
+    // ============================================================
+
+    function fetchVercelUsage() {
+        if (!hasVercelConfig) return
+
+        vercelLoading = true
+        vercelError = ""
+
+        curlRequest("https://ai-gateway.vercel.sh/v1/credits", function(response) {
+            vercelLoading = false
+
+            if (response.error) {
+                vercelError = response.error
+                return
+            }
+
+            if (response.status === 401 || response.status === 403) {
+                vercelError = "AI Gateway API key rejected - update in config"
+                return
+            }
+
+            if (response.status !== 200) {
+                vercelError = "Failed to fetch Token Pass credit: " + response.status
+                return
+            }
+
+            try {
+                processVercelData(JSON.parse(response.body))
+                lastUpdated = new Date()
+            } catch (e) {
+                vercelError = "Failed to parse Token Pass data"
+            }
+        }, {
+            bearerToken: cfg_vercelToken,
+        })
+    }
+
+    // /v1/credits reports dollars, not percentages. The 5-hour window limit is 20% of the monthly
+    // grant, so both percentages come from the window: Token Pass Plus reports none.
+    function processVercelData(data) {
+        var pass = data.token_pass
+
+        if (pass == null) {
+            vercelUsageData = null
+            vercelError = "No active Token Pass on this team"
+            return
+        }
+
+        var passWindow = pass.window
+        var windowLimit = passWindow == null ? 0 : parseFloat(passWindow.limit)
+
+        if (windowLimit <= 0) {
+            vercelUsageData = null
+            vercelError = "Token Pass Plus reports no 5-hour window to measure usage against"
+            return
+        }
+
+        var windowResetsAt = passWindow.resets_at == null ? null : new Date(passWindow.resets_at)
+        var resetsAt = pass.resets_at == null ? null : new Date(pass.resets_at)
+        var newData = {
+            session: {
+                used: parseFloat(passWindow.used) / windowLimit * 100,
+                resets_at: windowResetsAt,
+                resets_in: windowResetsAt == null ? "Starts on your next request" : formatTimeRemaining(windowResetsAt),
+            },
+        }
+
+        // remaining is null when AI Gateway cannot read the balance; keep the window alone then
+        if (pass.remaining != null) {
+            newData.monthly = {
+                used: Math.max(0, (1 - parseFloat(pass.remaining) / (windowLimit * 5)) * 100),
+                resets_at: resetsAt,
+                resets_in: formatTimeRemaining(resetsAt),
+            }
+        }
+
+        vercelUsageData = newData
+        vercelError = ""
+    }
+
+    // ============================================================
     // Shared utilities
     // ============================================================
 
@@ -654,6 +809,7 @@ PlasmoidItem {
         if (hasGlmConfig) fetchGlmUsage()
         if (hasCodexConfig) fetchCodexUsage()
         if (hasAntigravityConfig) fetchAntigravityUsage()
+        if (hasVercelConfig) fetchVercelUsage()
     }
 
     function formatTimeRemaining(resetsAt) {
@@ -700,13 +856,26 @@ PlasmoidItem {
         return Math.floor(diff / 86400) + "d ago"
     }
 
-    function formatToolName(code) {
-        var names = {
-            "search-prime": "Web Search",
-            "web-reader": "Web Reader",
-            "zread": "ZRead",
-        }
-        return names[code] || code
+    function usageWindows(data, keys) {
+        if (data == null) return []
+
+        return keys
+            .filter(key => data[key] != null)
+            .map(key => ({
+                label: windowLabels[key],
+                used: data[key].used,
+                resets_in: data[key].resets_in,
+                color: getUsageColor(data[key].used),
+            }))
+    }
+
+    function codexCreditsExtras(data) {
+        if (data == null || data.credits == null || !data.credits.hasCredits || data.credits.unlimited) return []
+
+        return [{
+            label: "Credits Balance",
+            value: data.credits.balance == null ? "—" : "$" + data.credits.balance.toFixed(2),
+        }]
     }
 
     // ============================================================
@@ -717,72 +886,18 @@ PlasmoidItem {
     toolTipSubText: {
         var parts = []
 
-        if (hasClaudeConfig && usageData) {
-            if (usageData.session) {
-                var text = "Claude Session: " + Math.round(usageData.session.used) + "%"
-                if (usageData.session.resets_in) text += " - " + usageData.session.resets_in
-                parts.push(text)
-            }
+        enabledServices.forEach(service => service.windows.forEach(usage => {
+            var text = service.name + " " + usage.label + ": " + Math.round(usage.used) + "%"
+            if (usage.resets_in) text += " - " + usage.resets_in
+            parts.push(text)
+        }))
 
-            if (usageData.weekly) {
-                var text = "Claude Weekly: " + Math.round(usageData.weekly.used) + "%"
-                if (usageData.weekly.resets_in) text += " - " + usageData.weekly.resets_in
-                parts.push(text)
-            }
-        }
+        if (parts.length > 0) return parts.join("\n")
+        if (!hasAnyConfig) return "No service configured"
 
-        if (hasGlmConfig && glmUsageData) {
-            if (glmUsageData.tokensLimit) {
-                var text = "GLM Session: " + Math.round(glmUsageData.tokensLimit.percentage) + "%"
-                if (glmUsageData.tokensLimit.resetsIn) text += " - " + glmUsageData.tokensLimit.resetsIn
-                parts.push(text)
-            }
+        var failed = enabledServices.find(service => service.error !== "")
 
-            if (glmUsageData.timeLimit) {
-                var text = "GLM Tools: " + Math.round(glmUsageData.timeLimit.percentage) + "%"
-                if (glmUsageData.timeLimit.resetsIn) text += " - " + glmUsageData.timeLimit.resetsIn
-                parts.push(text)
-            }
-        }
-
-        if (hasCodexConfig && codexUsageData) {
-            if (codexUsageData.session) {
-                var text = "Codex Session: " + Math.round(codexUsageData.session.used) + "%"
-                if (codexUsageData.session.resets_in) text += " - " + codexUsageData.session.resets_in
-                parts.push(text)
-            }
-
-            if (codexUsageData.weekly) {
-                var text = "Codex Weekly: " + Math.round(codexUsageData.weekly.used) + "%"
-                if (codexUsageData.weekly.resets_in) text += " - " + codexUsageData.weekly.resets_in
-                parts.push(text)
-            }
-        }
-
-        if (hasAntigravityConfig && antigravityUsageData) {
-            if (antigravityUsageData.session) {
-                var text = "Antigravity Session: " + Math.round(antigravityUsageData.session.used) + "%"
-                if (antigravityUsageData.session.resets_in) text += " - " + antigravityUsageData.session.resets_in
-                parts.push(text)
-            }
-
-            if (antigravityUsageData.weekly) {
-                var text = "Antigravity Weekly: " + Math.round(antigravityUsageData.weekly.used) + "%"
-                if (antigravityUsageData.weekly.resets_in) text += " - " + antigravityUsageData.weekly.resets_in
-                parts.push(text)
-            }
-        }
-
-        if (parts.length === 0) {
-            if (!hasAnyConfig) return "No service configured"
-            if (lastError) return lastError
-            if (glmError) return glmError
-            if (codexError) return codexError
-            if (antigravityError) return antigravityError
-            return "Loading..."
-        }
-
-        return parts.join("\n")
+        return failed ? failed.error : "Loading..."
     }
 
     // Watch for configuration changes
@@ -804,6 +919,16 @@ PlasmoidItem {
     onCfg_antigravityEnabledChanged: {
         if (cfg_antigravityEnabled) probeAntigravity()
         else antigravityUsageData = null
+    }
+
+    onCfg_vercelEnabledChanged: {
+        if (cfg_vercelEnabled) fetchVercelUsage()
+        else vercelUsageData = null
+    }
+
+    onCfg_vercelTokenChanged: {
+        vercelUsageData = null
+        if (cfg_vercelToken) fetchVercelUsage()
     }
 
     onCfg_glmTokenChanged: {
@@ -831,14 +956,11 @@ PlasmoidItem {
     compactRepresentation: PlasmaComponents.AbstractButton {
         id: compactRep
 
-        readonly property int ringCount: {
-            var rings = 0
-            if (hasClaudeConfig) rings++
-            if (hasGlmConfig) rings++
-            if (hasCodexConfig) rings++
-            if (hasAntigravityConfig) rings++
-            return Math.max(rings, 1)
-        }
+        readonly property int ringCount: Math.max(enabledServices.length, 1)
+        readonly property real ringSize: Math.min(height, width / ringCount) - Kirigami.Units.smallSpacing
+
+        // A ring hides while its first fetch runs, then stays up through later refreshes
+        readonly property var rings: enabledServices.filter(service => !service.loading || service.hasData)
 
         Layout.minimumWidth: Kirigami.Units.gridUnit * 1.6 * ringCount
         Layout.preferredWidth: Kirigami.Units.gridUnit * 1.6 * ringCount
@@ -850,8 +972,8 @@ PlasmoidItem {
 
         PlasmaComponents.BusyIndicator {
             anchors.centerIn: parent
-            running: isLoading && !usageData && !glmUsageData && !codexUsageData && !antigravityUsageData
-            visible: isLoading && !usageData && !glmUsageData && !codexUsageData && !antigravityUsageData
+            running: compactRep.rings.length === 0 && isLoading
+            visible: running
             implicitWidth: Kirigami.Units.gridUnit
             implicitHeight: Kirigami.Units.gridUnit
         }
@@ -860,351 +982,19 @@ PlasmoidItem {
             anchors.centerIn: parent
             spacing: Kirigami.Units.smallSpacing
 
-            // Claude ring
-            Item {
-                id: claudeRingContainer
-                visible: hasClaudeConfig && (!claudeLoading || usageData)
+            Repeater {
+                model: compactRep.rings
 
-                property real ringSize: Math.min(compactRep.height, compactRep.width / compactRep.ringCount) - Kirigami.Units.smallSpacing
+                delegate: UsageRing {
+                    required property var modelData
 
-                width: ringSize
-                height: ringSize
-
-                Shape {
-                    id: claudeRing
-                    anchors.fill: parent
-                    layer.enabled: true
-                    layer.samples: 8
-
-                    property real ringWidth: claudeRingContainer.ringSize * 0.15
-                    property real ringRadius: (claudeRingContainer.ringSize - ringWidth) / 2
-                    property real centerXY: claudeRingContainer.ringSize / 2
-
-                    property bool hasError: lastError && !usageData
-                    property bool hasData: usageData && usageData.session
-                    property real sessionUsed: hasData ? usageData.session.used : 0
-
-                    property real sweepAngle: {
-                        if (hasError) return 360
-                        if (hasData) return (Math.min(Math.max(sessionUsed, 0), 100) / 100) * 360
-                        return 0
-                    }
-
-                    property color arcColor: {
-                        if (hasError) return Kirigami.Theme.negativeTextColor
-                        if (hasData) return getUsageColor(sessionUsed)
-                        return Kirigami.Theme.disabledTextColor
-                    }
-
-                    // Background track
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: Qt.rgba(
-                            Kirigami.Theme.textColor.r,
-                            Kirigami.Theme.textColor.g,
-                            Kirigami.Theme.textColor.b,
-                            0.15
-                        )
-                        strokeWidth: claudeRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: claudeRing.centerXY
-                            centerY: claudeRing.centerXY
-                            radiusX: claudeRing.ringRadius
-                            radiusY: claudeRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: 360
-                        }
-                    }
-
-                    // Foreground progress arc
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: claudeRing.arcColor
-                        strokeWidth: claudeRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: claudeRing.centerXY
-                            centerY: claudeRing.centerXY
-                            radiusX: claudeRing.ringRadius
-                            radiusY: claudeRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: claudeRing.sweepAngle
-                        }
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    anchors.centerIn: parent
-                    text: "C"
-                    font.pixelSize: claudeRingContainer.ringSize * 0.45
-                    font.bold: true
-                    color: "white"
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
-            }
-
-            // GLM ring
-            Item {
-                id: glmRingContainer
-                visible: hasGlmConfig && (!glmLoading || glmUsageData)
-
-                property real ringSize: Math.min(compactRep.height, compactRep.width / compactRep.ringCount) - Kirigami.Units.smallSpacing
-
-                width: ringSize
-                height: ringSize
-
-                Shape {
-                    id: glmRing
-                    anchors.fill: parent
-                    layer.enabled: true
-                    layer.samples: 8
-
-                    property real ringWidth: glmRingContainer.ringSize * 0.15
-                    property real ringRadius: (glmRingContainer.ringSize - ringWidth) / 2
-                    property real centerXY: glmRingContainer.ringSize / 2
-
-                    property bool hasError: glmError && !glmUsageData
-                    property bool hasData: glmUsageData && glmUsageData.tokensLimit
-                    property real usedPercentage: hasData ? glmUsageData.tokensLimit.percentage : 0
-
-                    property real sweepAngle: {
-                        if (hasError) return 360
-                        if (hasData) return (Math.min(Math.max(usedPercentage, 0), 100) / 100) * 360
-                        return 0
-                    }
-
-                    property color arcColor: {
-                        if (hasError) return Kirigami.Theme.negativeTextColor
-                        if (hasData) return getUsageColor(usedPercentage)
-                        return Kirigami.Theme.disabledTextColor
-                    }
-
-                    // Background track
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: Qt.rgba(
-                            Kirigami.Theme.textColor.r,
-                            Kirigami.Theme.textColor.g,
-                            Kirigami.Theme.textColor.b,
-                            0.15
-                        )
-                        strokeWidth: glmRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: glmRing.centerXY
-                            centerY: glmRing.centerXY
-                            radiusX: glmRing.ringRadius
-                            radiusY: glmRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: 360
-                        }
-                    }
-
-                    // Foreground progress arc
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: glmRing.arcColor
-                        strokeWidth: glmRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: glmRing.centerXY
-                            centerY: glmRing.centerXY
-                            radiusX: glmRing.ringRadius
-                            radiusY: glmRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: glmRing.sweepAngle
-                        }
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    anchors.centerIn: parent
-                    text: "G"
-                    font.pixelSize: glmRingContainer.ringSize * 0.45
-                    font.bold: true
-                    color: "white"
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
-            }
-
-            // Codex (OpenAI) ring
-            Item {
-                id: codexRingContainer
-                visible: hasCodexConfig && (!(codexLoading || codexAuthLoading) || codexUsageData)
-
-                property real ringSize: Math.min(compactRep.height, compactRep.width / compactRep.ringCount) - Kirigami.Units.smallSpacing
-
-                width: ringSize
-                height: ringSize
-
-                Shape {
-                    id: codexRing
-                    anchors.fill: parent
-                    layer.enabled: true
-                    layer.samples: 8
-
-                    property real ringWidth: codexRingContainer.ringSize * 0.15
-                    property real ringRadius: (codexRingContainer.ringSize - ringWidth) / 2
-                    property real centerXY: codexRingContainer.ringSize / 2
-
-                    property bool hasError: codexError && !codexUsageData
-                    property bool hasData: codexUsageData && codexUsageData.session
-                    property real sessionUsed: hasData ? codexUsageData.session.used : 0
-
-                    property real sweepAngle: {
-                        if (hasError) return 360
-                        if (hasData) return (Math.min(Math.max(sessionUsed, 0), 100) / 100) * 360
-                        return 0
-                    }
-
-                    property color arcColor: {
-                        if (hasError) return Kirigami.Theme.negativeTextColor
-                        if (hasData) return getUsageColor(sessionUsed)
-                        return Kirigami.Theme.disabledTextColor
-                    }
-
-                    // Background track
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: Qt.rgba(
-                            Kirigami.Theme.textColor.r,
-                            Kirigami.Theme.textColor.g,
-                            Kirigami.Theme.textColor.b,
-                            0.15
-                        )
-                        strokeWidth: codexRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: codexRing.centerXY
-                            centerY: codexRing.centerXY
-                            radiusX: codexRing.ringRadius
-                            radiusY: codexRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: 360
-                        }
-                    }
-
-                    // Foreground progress arc
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: codexRing.arcColor
-                        strokeWidth: codexRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: codexRing.centerXY
-                            centerY: codexRing.centerXY
-                            radiusX: codexRing.ringRadius
-                            radiusY: codexRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: codexRing.sweepAngle
-                        }
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    anchors.centerIn: parent
-                    text: "O"
-                    font.pixelSize: codexRingContainer.ringSize * 0.45
-                    font.bold: true
-                    color: "white"
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
-            }
-
-            // Antigravity ring
-            Item {
-                id: antigravityRingContainer
-                visible: hasAntigravityConfig && (!antigravityLoading || antigravityUsageData)
-
-                property real ringSize: Math.min(compactRep.height, compactRep.width / compactRep.ringCount) - Kirigami.Units.smallSpacing
-
-                width: ringSize
-                height: ringSize
-
-                Shape {
-                    id: antigravityRing
-                    anchors.fill: parent
-                    layer.enabled: true
-                    layer.samples: 8
-
-                    property real ringWidth: antigravityRingContainer.ringSize * 0.15
-                    property real ringRadius: (antigravityRingContainer.ringSize - ringWidth) / 2
-                    property real centerXY: antigravityRingContainer.ringSize / 2
-
-                    property bool hasError: antigravityError && !antigravityUsageData
-                    property bool hasData: antigravityUsageData && antigravityUsageData.session
-                    property real sessionUsed: hasData ? antigravityUsageData.session.used : 0
-
-                    property real sweepAngle: {
-                        if (hasError) return 360
-                        if (hasData) return (Math.min(Math.max(sessionUsed, 0), 100) / 100) * 360
-                        return 0
-                    }
-
-                    property color arcColor: {
-                        if (hasError) return Kirigami.Theme.negativeTextColor
-                        if (hasData) return getUsageColor(sessionUsed)
-                        return Kirigami.Theme.disabledTextColor
-                    }
-
-                    // Background track
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: Qt.rgba(
-                            Kirigami.Theme.textColor.r,
-                            Kirigami.Theme.textColor.g,
-                            Kirigami.Theme.textColor.b,
-                            0.15
-                        )
-                        strokeWidth: antigravityRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: antigravityRing.centerXY
-                            centerY: antigravityRing.centerXY
-                            radiusX: antigravityRing.ringRadius
-                            radiusY: antigravityRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: 360
-                        }
-                    }
-
-                    // Foreground progress arc
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: antigravityRing.arcColor
-                        strokeWidth: antigravityRing.ringWidth
-                        capStyle: ShapePath.RoundCap
-
-                        PathAngleArc {
-                            centerX: antigravityRing.centerXY
-                            centerY: antigravityRing.centerXY
-                            radiusX: antigravityRing.ringRadius
-                            radiusY: antigravityRing.ringRadius
-                            startAngle: -90
-                            sweepAngle: antigravityRing.sweepAngle
-                        }
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    anchors.centerIn: parent
-                    text: "A"
-                    font.pixelSize: antigravityRingContainer.ringSize * 0.45
-                    font.bold: true
-                    color: "white"
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
+                    Layout.preferredWidth: compactRep.ringSize
+                    Layout.preferredHeight: compactRep.ringSize
+                    letter: modelData.letter
+                    hasError: modelData.error !== "" && !modelData.hasData
+                    hasData: modelData.windows.length > 0
+                    used: hasData ? modelData.windows[0].used : 0
+                    progressColor: hasData ? modelData.windows[0].color : Kirigami.Theme.highlightColor
                 }
             }
         }
@@ -1213,32 +1003,6 @@ PlasmoidItem {
     // ============================================================
     // Full Representation (Popup)
     // ============================================================
-
-    component LoadingRow: RowLayout {
-        id: loadingRow
-
-        property string message
-
-        Layout.fillWidth: true
-        Layout.leftMargin: Kirigami.Units.smallSpacing
-        Layout.rightMargin: Kirigami.Units.smallSpacing
-        Layout.topMargin: Kirigami.Units.smallSpacing
-        spacing: Kirigami.Units.smallSpacing
-
-        PlasmaComponents.BusyIndicator {
-            running: loadingRow.visible
-            implicitWidth: Kirigami.Units.gridUnit
-            implicitHeight: Kirigami.Units.gridUnit
-        }
-
-        PlasmaComponents.Label {
-            text: loadingRow.message
-            font.pixelSize: Kirigami.Units.gridUnit * 0.8
-            color: Kirigami.Theme.disabledTextColor
-            Layout.fillWidth: true
-            wrapMode: Text.WordWrap
-        }
-    }
 
     fullRepresentation: ColumnLayout {
         id: fullRep
@@ -1312,666 +1076,15 @@ PlasmoidItem {
             Item { Layout.fillHeight: true }
         }
 
-        // ============================================================
-        // Claude section
-        // ============================================================
-
-        ColumnLayout {
-            visible: hasClaudeConfig
-            Layout.fillWidth: true
-            spacing: 0
-
-            // Section title
-            PlasmaComponents.Label {
-                text: "Claude"
-                font.bold: true
-                font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-            }
-
-            // Error state
-            PlasmaComponents.Label {
-                visible: hasClaudeConfig && lastError !== "" && !usageData
-                text: lastError
-                color: Kirigami.Theme.negativeTextColor
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-            }
-
-            LoadingRow {
-                visible: claudeLoading && !usageData && lastError === ""
-                message: "Reading usage from the Claude Code CLI"
-            }
-
-            // Session usage
-            ColumnLayout {
-                visible: usageData && usageData.session
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Session (5h window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: usageData && usageData.session ? usageData.session.used : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: usageData && usageData.session
-                                ? getUsageColor(usageData.session.used)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: usageData && usageData.session
-                            ? Math.round(usageData.session.used) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: usageData && usageData.session ? usageData.session.resets_in : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
-            }
-
-            // Weekly usage
-            ColumnLayout {
-                visible: usageData && usageData.weekly
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.largeSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Weekly (7 day window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: usageData && usageData.weekly ? usageData.weekly.used : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: usageData && usageData.weekly
-                                ? getUsageColor(usageData.weekly.used)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: usageData && usageData.weekly
-                            ? Math.round(usageData.weekly.used) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: usageData && usageData.weekly ? usageData.weekly.resets_in : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
-            }
-        }
-
-        // Separator between sections
-        Kirigami.Separator {
-            visible: hasClaudeConfig && (hasGlmConfig || hasCodexConfig || hasAntigravityConfig)
-            Layout.fillWidth: true
-            Layout.topMargin: Kirigami.Units.largeSpacing
-            Layout.bottomMargin: Kirigami.Units.largeSpacing
-        }
-
-        // ============================================================
-        // GLM section
-        // ============================================================
-
-        ColumnLayout {
-            visible: hasGlmConfig
-            Layout.fillWidth: true
-            spacing: 0
-
-            // Section title
-            PlasmaComponents.Label {
-                text: "GLM"
-                font.bold: true
-                font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-            }
-
-            // Error state
-            PlasmaComponents.Label {
-                visible: hasGlmConfig && glmError !== "" && !glmUsageData
-                text: glmError
-                color: Kirigami.Theme.negativeTextColor
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-            }
-
-            LoadingRow {
-                visible: glmLoading && !glmUsageData && glmError === ""
-                message: "Fetching usage from z.ai"
-            }
-
-            // Session (5h window) - progress bar
-            ColumnLayout {
-                visible: glmUsageData && glmUsageData.tokensLimit
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Session (5h window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: glmUsageData && glmUsageData.tokensLimit ? glmUsageData.tokensLimit.percentage : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: glmUsageData && glmUsageData.tokensLimit
-                                ? getUsageColor(glmUsageData.tokensLimit.percentage)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: glmUsageData && glmUsageData.tokensLimit
-                            ? Math.round(glmUsageData.tokensLimit.percentage) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: glmUsageData && glmUsageData.tokensLimit ? glmUsageData.tokensLimit.resetsIn : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
-            }
-
-            // Tools (Monthly window) - progress bar
-            ColumnLayout {
-                visible: glmUsageData && glmUsageData.timeLimit
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.largeSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Tools (Monthly window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: glmUsageData && glmUsageData.timeLimit ? glmUsageData.timeLimit.percentage : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: glmUsageData && glmUsageData.timeLimit
-                                ? getUsageColor(glmUsageData.timeLimit.percentage)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: glmUsageData && glmUsageData.timeLimit
-                            ? Math.round(glmUsageData.timeLimit.percentage) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: glmUsageData && glmUsageData.timeLimit ? glmUsageData.timeLimit.resetsIn : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
-            }
-        }
-
-        // Separator between GLM and Codex
-        Kirigami.Separator {
-            visible: hasGlmConfig && (hasCodexConfig || hasAntigravityConfig)
-            Layout.fillWidth: true
-            Layout.topMargin: Kirigami.Units.largeSpacing
-            Layout.bottomMargin: Kirigami.Units.largeSpacing
-        }
-
-        // ============================================================
-        // Codex (OpenAI) section
-        // ============================================================
-
-        ColumnLayout {
-            visible: hasCodexConfig
-            Layout.fillWidth: true
-            spacing: 0
-
-            // Section title
-            PlasmaComponents.Label {
-                text: "Codex (OpenAI)"
-                font.bold: true
-                font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-            }
-
-            // Error state
-            PlasmaComponents.Label {
-                visible: hasCodexConfig && codexError !== "" && !codexUsageData
-                text: codexError
-                color: Kirigami.Theme.negativeTextColor
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-            }
-
-            LoadingRow {
-                visible: (codexLoading || codexAuthLoading) && !codexUsageData && codexError === ""
-                message: "Fetching usage from ChatGPT"
-            }
-
-            // Session usage (primary window - 5h)
-            ColumnLayout {
-                visible: codexUsageData && codexUsageData.session
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Session (5h window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: codexUsageData && codexUsageData.session ? codexUsageData.session.used : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: codexUsageData && codexUsageData.session
-                                ? getUsageColor(codexUsageData.session.used)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: codexUsageData && codexUsageData.session
-                            ? Math.round(codexUsageData.session.used) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: codexUsageData && codexUsageData.session ? codexUsageData.session.resets_in : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
-            }
-
-            // Weekly usage (secondary window - 7d)
-            ColumnLayout {
-                visible: codexUsageData && codexUsageData.weekly
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.largeSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Weekly (7 day window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: codexUsageData && codexUsageData.weekly ? codexUsageData.weekly.used : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: codexUsageData && codexUsageData.weekly
-                                ? getUsageColor(codexUsageData.weekly.used)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: codexUsageData && codexUsageData.weekly
-                            ? Math.round(codexUsageData.weekly.used) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: codexUsageData && codexUsageData.weekly ? codexUsageData.weekly.resets_in : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
-            }
-
-            // Credits balance (optional)
-            ColumnLayout {
-                visible: codexUsageData && codexUsageData.credits && codexUsageData.credits.hasCredits && !codexUsageData.credits.unlimited
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.largeSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Credits Balance"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                PlasmaComponents.Label {
-                    text: codexUsageData && codexUsageData.credits && codexUsageData.credits.balance !== null
-                        ? "$" + codexUsageData.credits.balance.toFixed(2)
-                        : "—"
-                    font.bold: true
-                    font.pixelSize: Kirigami.Units.gridUnit * 1.1
-                }
-            }
-        }
-
-        // Separator between Codex and Antigravity
-        Kirigami.Separator {
-            visible: hasCodexConfig && hasAntigravityConfig
-            Layout.fillWidth: true
-            Layout.topMargin: Kirigami.Units.largeSpacing
-            Layout.bottomMargin: Kirigami.Units.largeSpacing
-        }
-
-        // ============================================================
-        // Antigravity section
-        // ============================================================
-
-        ColumnLayout {
-            visible: hasAntigravityConfig
-            Layout.fillWidth: true
-            spacing: 0
-
-            // Section title
-            PlasmaComponents.Label {
-                text: "Antigravity"
-                font.bold: true
-                font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-            }
-
-            // Error state
-            PlasmaComponents.Label {
-                visible: hasAntigravityConfig && antigravityError !== "" && !antigravityUsageData
-                text: antigravityError
-                color: Kirigami.Theme.negativeTextColor
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-            }
-
-            LoadingRow {
-                visible: antigravityLoading && !antigravityUsageData && antigravityError === ""
-                message: "Reading quota from the Antigravity CLI"
-            }
-
-            // Gemini session usage (5h window)
-            ColumnLayout {
-                visible: antigravityUsageData && antigravityUsageData.session
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.smallSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Gemini (5h window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: antigravityUsageData && antigravityUsageData.session ? antigravityUsageData.session.used : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: antigravityUsageData && antigravityUsageData.session
-                                ? getUsageColor(antigravityUsageData.session.used)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: antigravityUsageData && antigravityUsageData.session
-                            ? Math.round(antigravityUsageData.session.used) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: antigravityUsageData && antigravityUsageData.session ? antigravityUsageData.session.resets_in : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
-            }
-
-            // Gemini weekly usage (7 day window)
-            ColumnLayout {
-                visible: antigravityUsageData && antigravityUsageData.weekly
-                Layout.fillWidth: true
-                Layout.leftMargin: Kirigami.Units.smallSpacing
-                Layout.rightMargin: Kirigami.Units.smallSpacing
-                Layout.topMargin: Kirigami.Units.largeSpacing
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents.Label {
-                    text: "Gemini (7 day window)"
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.9
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Kirigami.Units.smallSpacing
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        implicitHeight: Kirigami.Units.gridUnit * 0.4
-                        radius: height / 2
-                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.15)
-
-                        property real progressValue: antigravityUsageData && antigravityUsageData.weekly ? antigravityUsageData.weekly.used : 0
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: parent.width * (Math.min(Math.max(parent.progressValue, 0), 100) / 100)
-                            radius: parent.radius
-                            color: antigravityUsageData && antigravityUsageData.weekly
-                                ? getUsageColor(antigravityUsageData.weekly.used)
-                                : Kirigami.Theme.highlightColor
-
-                            Behavior on width {
-                                NumberAnimation { duration: 200 }
-                            }
-                        }
-                    }
-
-                    PlasmaComponents.Label {
-                        text: antigravityUsageData && antigravityUsageData.weekly
-                            ? Math.round(antigravityUsageData.weekly.used) + "%"
-                            : "0%"
-                        font.bold: true
-                        Layout.minimumWidth: Kirigami.Units.gridUnit * 2
-                        horizontalAlignment: Text.AlignRight
-                    }
-                }
-
-                PlasmaComponents.Label {
-                    text: antigravityUsageData && antigravityUsageData.weekly ? antigravityUsageData.weekly.resets_in : ""
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-                    color: Kirigami.Theme.disabledTextColor
-                }
+        Repeater {
+            model: enabledServices
+
+            delegate: ServiceSection {
+                required property var modelData
+                required property int index
+
+                service: modelData
+                showSeparator: index > 0
             }
         }
 
@@ -1997,5 +1110,6 @@ PlasmoidItem {
         if (hasGlmConfig) fetchGlmUsage()
         resolveCodexToken()
         probeAntigravity()
+        if (hasVercelConfig) fetchVercelUsage()
     }
 }
