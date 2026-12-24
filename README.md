@@ -85,9 +85,13 @@ needs an AI Gateway API key. Create one in the Vercel dashboard under AI Gateway
 `vercel ai-gateway api-keys create --name plasma-widget`. The Vercel CLI login token does not work:
 AI Gateway rejects it.
 
-The ring (`V`) shows the 5-hour window, and the popup also shows the monthly allowance used. The
-endpoint reports dollars, so the widget derives the monthly allowance from the 5-hour window limit,
-which is 20% of it. Token Pass Plus has no 5-hour windows, so the widget cannot track that tier.
+The ring (`V`) shows the 5-hour window, and the popup also shows the monthly allowance used. Token
+Pass Plus has no 5-hour windows, so the widget cannot track that tier.
+
+The remaining credit alone does not give the monthly usage, so the widget also reads the pass spend
+for the billing cycle with `vercel metrics`. This needs the [Vercel CLI](https://vercel.com/docs/cli)
+installed, logged in and set to the team that holds the pass. Without it, the popup shows only the
+5-hour window.
 
 ## How It Works
 

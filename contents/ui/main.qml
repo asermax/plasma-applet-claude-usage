@@ -725,20 +725,76 @@ PlasmoidItem {
                 return
             }
 
+            var data
+
             try {
-                processVercelData(JSON.parse(response.body))
-                lastUpdated = new Date()
+                data = JSON.parse(response.body)
             } catch (e) {
                 vercelError = "Failed to parse Token Pass data"
+                return
             }
+
+            vercelLoading = true
+
+            fetchVercelSpend(data.token_pass, function(spend) {
+                vercelLoading = false
+                processVercelData(data, spend)
+                lastUpdated = new Date()
+            })
         }, {
             bearerToken: cfg_vercelToken,
         })
     }
 
-    // /v1/credits reports dollars, not percentages. The 5-hour window limit is 20% of the monthly
-    // grant, so both percentages come from the window: Token Pass Plus reports none.
-    function processVercelData(data) {
+    // Calls back with the dollars the pass has covered this billing cycle, or null when the
+    // Vercel CLI cannot report them
+    function fetchVercelSpend(pass, callback) {
+        if (pass == null || pass.resets_at == null) {
+            callback(null)
+            return
+        }
+
+        var cmd = "timeout 30 vercel metrics vercel.ai_gateway.request.cost --all --aggregation sum"
+            + " -q 'aiProvider:token-pass' --json"
+            + " --since " + shellEscape(vercelCycleStart(new Date(pass.resets_at)).toISOString())
+            // The CLI ends its JSON without a newline, so a plain echo would join the exit code to it
+            + " 2>/dev/null; printf '\\n%s' $?"
+
+        requestHandlers[cmd] = function(response) {
+            var spend = null
+
+            if (response.status === 0) {
+                try {
+                    var summary = JSON.parse(response.body).summary
+
+                    spend = summary.length === 0 ? 0 : summary[0].vercel_ai_gateway_request_cost_sum
+                } catch (e) {
+                    console.warn("Failed to parse Vercel CLI metrics:", e)
+                }
+            }
+
+            callback(typeof spend === "number" ? spend : null)
+        }
+
+        executable.connectSource(cmd)
+    }
+
+    // The pass renews monthly. Day 0 of the reset month is the last day of the previous one,
+    // which keeps a reset on the 31st from overflowing back into the reset month.
+    function vercelCycleStart(resetsAt) {
+        var start = new Date(resetsAt)
+        var lastDay = new Date(Date.UTC(resetsAt.getUTCFullYear(), resetsAt.getUTCMonth(), 0)).getUTCDate()
+
+        start.setUTCDate(1)
+        start.setUTCMonth(start.getUTCMonth() - 1)
+        start.setUTCDate(Math.min(resetsAt.getUTCDate(), lastDay))
+
+        return start
+    }
+
+    // /v1/credits reports dollars, not percentages. The session percentage comes from the 5-hour
+    // window, which Token Pass Plus does not have.
+    function processVercelData(data, spend) {
         var pass = data.token_pass
 
         if (pass == null) {
@@ -766,10 +822,15 @@ PlasmoidItem {
             },
         }
 
-        // remaining is null when AI Gateway cannot read the balance; keep the window alone then
-        if (pass.remaining != null) {
+        // remaining can equal granted on a pass that has been used, so it cannot give the usage
+        // alone. This is the calculation behind the percentage in the Vercel dashboard.
+        if (pass.granted != null && pass.remaining != null && spend != null) {
+            var remaining = parseFloat(pass.remaining)
+            var used = Math.max(parseFloat(pass.granted) - remaining, spend)
+            var total = used + remaining
+
             newData.monthly = {
-                used: Math.max(0, (1 - parseFloat(pass.remaining) / (windowLimit * 5)) * 100),
+                used: total > 0 ? used / total * 100 : 0,
                 resets_at: resetsAt,
                 resets_in: formatTimeRemaining(resetsAt),
             }
